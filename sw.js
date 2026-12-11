@@ -1,6 +1,6 @@
 // Keeps Divexplore working offline (at the dive site) once it has been opened.
 // Bump VERSION whenever a file below changes so phones fetch the new copy.
-const VERSION = 'divexplore-1';
+const VERSION = 'divexplore-2';
 const FILES = ['./', 'index.html', 'engine.js', 'app.js', 'manifest.webmanifest',
   'icons/icon-192.png', 'icons/icon-512.png', 'icons/apple-touch-icon.png', 'icons/logo.png'];
 

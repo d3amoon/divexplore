@@ -207,14 +207,20 @@
   }
 
   // ---------- Dive planner ----------
+  // levels: further levels after the first, [{depth, minutes}], each time counted from leaving the
+  // level before (the move there included), like the first level's bottom time.
   function defaultInput(over = {}) {
     return Object.assign({
       depth: 45, bottomTime: 25, bottomGas: AIR, decoGases: [],
       gradientFactors: { low: 0.3, high: 0.7 }, environment: Env.sea,
       descentRate: 18, ascentRate: 9, decoAscentRate: 9, stopInterval: 3, lastStopDepth: 3,
       bottomMaxPpO2: 1.4, decoMaxPpO2: 1.6, gasSwitchMinutes: 1, safetyStop: { depth: 5, minutes: 3 },
+      levels: [],
     }, over);
   }
+  const allLevels = i => [{ depth: i.depth, minutes: i.bottomTime }].concat(i.levels || []);
+  const maxDepth = i => (i.levels || []).reduce((m, l) => Math.max(m, l.depth), i.depth);
+  const bottomPhaseMinutes = i => (i.levels || []).reduce((t, l) => t + l.minutes, i.bottomTime);
 
   const warningText = w => {
     switch (w.kind) {
@@ -227,6 +233,8 @@
       case 'otuHigh': return `${fmt(w.otu, 0)} OTU exceeds 300 (multi-day limit).`;
       case 'descentLongerThanBottomTime': return 'Bottom time is shorter than the descent.';
       case 'decoGasUnusable': return `${gasName(w.gas)} is never used: it is no richer than a gas already available at its switch depth.`;
+      case 'levelShorterThanTravel': return `The ${fmt(w.depth, 0)} m level is shorter than the time it takes to get there.`;
+      case 'levelAboveCeiling': return `The ${fmt(w.depth, 0)} m level is above the ${fmt(w.ceiling, 0)} m decompression ceiling. Stay deeper, or stop before going up to it.`;
     }
     return '';
   };
@@ -236,14 +244,19 @@
   }
 
   function noDecompressionLimit(depth, g, gfHigh, env = Env.sea, descentRate = 18) {
-    let tissues = surfaceSaturated(env);
+    return noStopLimit(surfaceSaturated(env), 0, depth, descentRate, g, gfHigh, env);
+  }
+  // Longest time in whole minutes, counted from leaving startDepth, that can be spent at depth and
+  // still ascend directly at GF high. 999 means "unlimited".
+  function noStopLimit(start, startDepth, depth, rate, g, gfHigh, env) {
+    let tissues = copyTissues(start);
     const amb = ambient(env, depth);
-    const descent = depth / descentRate;
-    expose(tissues, env.surfacePressure, amb, g, descent);
+    const move = Math.abs(depth - startDepth) / rate;
+    expose(tissues, ambient(env, startDepth), amb, g, move);
     if (toleratedAmbient(tissues, gfHigh) > env.surfacePressure) return 0;
-    let time = descent;
-    let next = Math.ceil(descent);
-    if (next === descent) next += 1;
+    let time = move;
+    let next = Math.ceil(move);
+    if (next === move) next += 1;
     while (next <= 999) {
       const trial = copyTissues(tissues);
       expose(trial, amb, amb, g, next - time);
@@ -255,10 +268,29 @@
     return 999;
   }
 
-  function plan(input) {
+  // The profile as it is built: tissue loading, segments and runtime (Track in the Swift engine).
+  const newTrack = (tissues, env) => ({ tissues, env, segments: [], runtime: 0 });
+  const copyTrack = t => ({ tissues: copyTissues(t.tissues), env: t.env, segments: t.segments.map(s => Object.assign({}, s)), runtime: t.runtime });
+  function add(t, kind, d0, d1, minutes, g) {
+    if (!(minutes > 0)) return;
+    expose(t.tissues, ambient(t.env, d0), ambient(t.env, d1), g, minutes);
+    const last = t.segments[t.segments.length - 1];
+    if (last && last.kind === kind && gasEqual(last.gas, g) && last.endDepth === d0 &&
+        (kind === 'ascent' || (kind === 'decoStop' && d0 === d1))) {
+      last.endDepth = d1;
+      last.duration += minutes;
+    } else {
+      t.segments.push({ id: t.segments.length, kind, startDepth: d0, endDepth: d1, duration: minutes, runtimeStart: t.runtime, gas: g });
+    }
+    t.runtime += minutes;
+  }
+
+  // carryOver (for a repeat dive): {tissues, cnsPercent, otu} left by the dives before (see planDay).
+  function plan(input, carryOver = null) {
     const gfs = input.gradientFactors;
+    const levels = input.levels || [];
     if (!(input.depth > 0 && input.bottomTime > 0 && input.descentRate > 0 && input.ascentRate > 0 &&
-          input.decoAscentRate > 0 && input.stopInterval > 0)) {
+          input.decoAscentRate > 0 && input.stopInterval > 0 && levels.every(l => l.depth > 0 && l.minutes > 0))) {
       throw new PlanError('invalidInput', 'Depth, time and rates must be positive.');
     }
     if (!(gfs.low >= 0 && gfs.low <= 1 && gfs.high >= 0 && gfs.high <= 1 && gfs.low > 0 && gfs.high > 0)) {
@@ -266,31 +298,119 @@
     }
     const env = input.environment;
     const amb = d => ambient(env, d);
-    const tissues = surfaceSaturated(env);
-    const segments = [];
-    let runtime = 0;
+    const bottomGas = input.bottomGas;
+    const track = newTrack(carryOver ? copyTissues(carryOver.tissues) : surfaceSaturated(env), env);
     const warnings = [];
 
-    function add(kind, d0, d1, minutes, g) {
-      if (!(minutes > 0)) return;
-      expose(tissues, amb(d0), amb(d1), g, minutes);
-      const last = segments[segments.length - 1];
-      if (last && last.kind === kind && gasEqual(last.gas, g) && last.endDepth === d0 &&
-          (kind === 'ascent' || (kind === 'decoStop' && d0 === d1))) {
-        last.endDepth = d1;
-        last.duration += minutes;
-      } else {
-        segments.push({ id: segments.length, kind, startDepth: d0, endDepth: d1, duration: minutes, runtimeStart: runtime, gas: g });
-      }
-      runtime += minutes;
-    }
-
+    // Descent and the first level.
     const descentTime = input.depth / input.descentRate;
     if (descentTime > input.bottomTime) warnings.push({ kind: 'descentLongerThanBottomTime' });
-    add('descent', 0, input.depth, descentTime, input.bottomGas);
-    add('bottom', input.depth, input.depth, Math.max(0, input.bottomTime - descentTime), input.bottomGas);
+    let lastMove = { tissues: copyTissues(track.tissues), depth: 0, rate: input.descentRate };
+    add(track, 'descent', 0, input.depth, descentTime, bottomGas);
+    add(track, 'bottom', input.depth, input.depth, Math.max(0, input.bottomTime - descentTime), bottomGas);
 
+    // Later levels. Before leaving each level, work out the ascent from there for minimum gas.
+    const levelAscents = [];
+    let depth = input.depth;
+    for (const level of levels) {
+      const bailout = copyTrack(track);
+      const from = bailout.segments.length;
+      ascend(bailout, depth, input);
+      levelAscents.push(bailout.segments.slice(from));
+
+      const rate = level.depth > depth ? input.descentRate : input.ascentRate;
+      const move = Math.abs(level.depth - depth) / rate;
+      if (move > level.minutes) warnings.push({ kind: 'levelShorterThanTravel', depth: level.depth });
+      lastMove = { tissues: copyTissues(track.tissues), depth, rate };
+      add(track, 'travel', depth, level.depth, move, bottomGas);
+      let ceiling = toleratedAmbient(track.tissues, gfs.low);
+      add(track, 'bottom', level.depth, level.depth, Math.max(0, level.minutes - move), bottomGas);
+      ceiling = Math.max(ceiling, toleratedAmbient(track.tissues, gfs.low));
+      if (ceiling > amb(level.depth) + 1e-9) {
+        warnings.push({ kind: 'levelAboveCeiling', depth: level.depth, ceiling: depthAt(env, ceiling) });
+      }
+      depth = level.depth;
+    }
+
+    // Ascent.
+    const ascentStart = track.segments.length;
+    const ascent = ascend(track, depth, input);
+    levelAscents.push(track.segments.slice(ascentStart));
+    const firstStop = ascent.firstStop;
+    const segments = track.segments;
+
+    // Oxygen exposure. CNS carries on from earlier dives; OTU is kept per dive and per day.
     const ph = physics(env);
+    let cns = carryOver ? carryOver.cnsPercent : 0, otu = 0;
+    for (const s of segments) {
+      const e = exposure(ph.ppO2(s.gas, s.startDepth), ph.ppO2(s.gas, s.endDepth), s.duration);
+      cns += e.cns;
+      otu += e.otu;
+    }
+
+    // Warnings, for the deepest point of the dive.
+    const deepest = maxDepth(input);
+    const bottomPpO2 = ph.ppO2(bottomGas, deepest);
+    if (bottomPpO2 > input.bottomMaxPpO2 + 1e-9) warnings.push({ kind: 'bottomPpO2TooHigh', ppO2: bottomPpO2, limit: input.bottomMaxPpO2 });
+    const mind = ph.minimumOperatingDepth(bottomGas, 0.16);
+    if (mind > 0) warnings.push({ kind: 'hypoxicAtSurface', gas: bottomGas, minimumDepth: mind });
+    const density = ph.density(bottomGas, deepest);
+    if (density > ABSOLUTE_MAX_DENSITY) warnings.push({ kind: 'densityTooHigh', value: density });
+    else if (density > RECOMMENDED_MAX_DENSITY) warnings.push({ kind: 'densityHigh', value: density });
+    const end = ph.end(bottomGas, deepest);
+    if (end > 30.5) warnings.push({ kind: 'narcoticDepthHigh', end });
+    if (cns > 80) warnings.push({ kind: 'cnsHigh', percent: cns });
+    const dayOTU = (carryOver ? carryOver.otu : 0) + otu;
+    if (dayOTU > 300) warnings.push({ kind: 'otuHigh', otu: dayOTU });
+    for (const dg of input.decoGases) {
+      if (!ascent.used.has(gasKey(dg)) && firstStop !== null) warnings.push({ kind: 'decoGasUnusable', gas: dg });
+    }
+    for (const w of warnings) w.text = warningText(w);
+
+    const ndl = noStopLimit(lastMove.tissues, lastMove.depth, depth, lastMove.rate, bottomGas, gfs.high, env);
+    const totalRuntime = segments.length ? segments[segments.length - 1].runtimeStart + segments[segments.length - 1].duration : 0;
+    return {
+      input, segments, firstStopDepth: firstStop, cnsPercent: cns, otu, dayOTU, warnings, noDecompressionLimit: ndl,
+      carryOver, levelAscents, endTissues: track.tissues,
+      requiresDecompression: firstStop !== null,
+      totalRuntime,
+      timeToSurface: totalRuntime - bottomPhaseMinutes(input),
+    };
+  }
+
+  // What a dive starts with after `minutes` on the surface after dive p: tissues off-gassing on air
+  // at the surface, CNS halving every 90 minutes and OTU adding up over the day.
+  function carryOverAfter(p, minutes) {
+    const rest = Math.max(0, minutes);
+    const tissues = copyTissues(p.endTissues);
+    const sp = p.input.environment.surfacePressure;
+    expose(tissues, sp, sp, AIR, rest);
+    return { tissues, cnsPercent: p.cnsPercent * Math.pow(0.5, rest / 90), otu: p.dayOTU };
+  }
+
+  // Plans a day of dives: later = [{surfaceInterval, input}]. Returns [{plan} or {error}] per dive.
+  // A dive after one that can't be planned fails too.
+  function planDay(first, later = []) {
+    const out = [];
+    const attempt = (input, carry) => { try { return { plan: plan(input, carry) }; } catch (e) { return { error: e }; } };
+    out.push(attempt(first, null));
+    for (const dive of later) {
+      const prev = out[out.length - 1];
+      if (!prev.plan) {
+        out.push({ error: new PlanError('earlierDiveFailed', "An earlier dive that day can't be planned, so this one can't either.") });
+        continue;
+      }
+      out.push(attempt(dive.input, carryOverAfter(prev.plan, dive.surfaceInterval)));
+    }
+    return out;
+  }
+
+  // Ascends to the surface from startDepth, stopping where the gradient factors require and switching
+  // to richer deco gases at their MODs. Returns {firstStop, used} (used: set of gas keys).
+  function ascend(track, startDepth, input) {
+    const env = input.environment;
+    const amb = d => ambient(env, d);
+    const gfs = input.gradientFactors;
     const labelled = physics(Env.simplified);
     function bestGas(depth, current) {
       let best = current;
@@ -307,21 +427,21 @@
       return next < input.lastStopDepth - 1e-9 ? 0 : next;
     }
 
-    let depth = input.depth;
+    let depth = startDepth;
     let g = input.bottomGas;
     let firstStop = null;
     const used = new Set([gasKey(input.bottomGas)]);
 
-    const direct = copyTissues(tissues);
+    const direct = copyTissues(track.tissues);
     expose(direct, amb(depth), env.surfacePressure, g, depth / input.ascentRate);
     if (toleratedAmbient(direct, gfs.high) <= env.surfacePressure + 1e-9) {
       const ss = input.safetyStop;
       if (ss && depth > ss.depth) {
-        add('ascent', depth, ss.depth, (depth - ss.depth) / input.ascentRate, g);
-        add('safetyStop', ss.depth, ss.depth, ss.minutes, g);
+        add(track, 'ascent', depth, ss.depth, (depth - ss.depth) / input.ascentRate, g);
+        add(track, 'safetyStop', ss.depth, ss.depth, ss.minutes, g);
         depth = ss.depth;
       }
-      add('ascent', depth, 0, depth / input.ascentRate, g);
+      add(track, 'ascent', depth, 0, depth / input.ascentRate, g);
       depth = 0;
     }
 
@@ -339,7 +459,7 @@
       const target = nextStop(depth);
       const rate = firstStop === null ? input.ascentRate : input.decoAscentRate;
       const canAscend = () => {
-        const trial = copyTissues(tissues);
+        const trial = copyTissues(track.tissues);
         expose(trial, amb(depth), amb(target), g, (depth - target) / rate);
         return toleratedAmbient(trial, gfAt(target)) <= amb(target) + 1e-9;
       };
@@ -349,46 +469,15 @@
           needed = true;
           if (firstStop === null) firstStop = depth;
         }
-        add('decoStop', depth, depth, 1, g);
+        add(track, 'decoStop', depth, depth, 1, g);
         stopped += 1;
-        if (runtime > 2000) throw new PlanError('decompressionTooLong', 'Decompression is too long to plan (runtime over 2000 min).');
+        if (track.runtime > 2000) throw new PlanError('decompressionTooLong', 'Decompression is too long to plan (runtime over 2000 min).');
       }
-      if (stopped > 0 && !needed && segments.length) segments[segments.length - 1].kind = 'gasSwitch';
-      add('ascent', depth, target, (depth - target) / rate, g);
+      if (stopped > 0 && !needed && track.segments.length) track.segments[track.segments.length - 1].kind = 'gasSwitch';
+      add(track, 'ascent', depth, target, (depth - target) / rate, g);
       depth = target;
     }
-
-    let cns = 0, otu = 0;
-    for (const s of segments) {
-      const e = exposure(ph.ppO2(s.gas, s.startDepth), ph.ppO2(s.gas, s.endDepth), s.duration);
-      cns += e.cns;
-      otu += e.otu;
-    }
-
-    const bottomPpO2 = ph.ppO2(input.bottomGas, input.depth);
-    if (bottomPpO2 > input.bottomMaxPpO2 + 1e-9) warnings.push({ kind: 'bottomPpO2TooHigh', ppO2: bottomPpO2, limit: input.bottomMaxPpO2 });
-    const mind = ph.minimumOperatingDepth(input.bottomGas, 0.16);
-    if (mind > 0) warnings.push({ kind: 'hypoxicAtSurface', gas: input.bottomGas, minimumDepth: mind });
-    const density = ph.density(input.bottomGas, input.depth);
-    if (density > ABSOLUTE_MAX_DENSITY) warnings.push({ kind: 'densityTooHigh', value: density });
-    else if (density > RECOMMENDED_MAX_DENSITY) warnings.push({ kind: 'densityHigh', value: density });
-    const end = ph.end(input.bottomGas, input.depth);
-    if (end > 30.5) warnings.push({ kind: 'narcoticDepthHigh', end });
-    if (cns > 80) warnings.push({ kind: 'cnsHigh', percent: cns });
-    if (otu > 300) warnings.push({ kind: 'otuHigh', otu });
-    for (const dg of input.decoGases) {
-      if (!used.has(gasKey(dg)) && firstStop !== null) warnings.push({ kind: 'decoGasUnusable', gas: dg });
-    }
-    for (const w of warnings) w.text = warningText(w);
-
-    const ndl = noDecompressionLimit(input.depth, input.bottomGas, gfs.high, env, input.descentRate);
-    const totalRuntime = segments.length ? segments[segments.length - 1].runtimeStart + segments[segments.length - 1].duration : 0;
-    return {
-      input, segments, firstStopDepth: firstStop, cnsPercent: cns, otu, warnings, noDecompressionLimit: ndl,
-      requiresDecompression: firstStop !== null,
-      totalRuntime,
-      timeToSurface: totalRuntime - input.bottomTime,
-    };
+    return { firstStop, used };
   }
   const isStop = s => s.kind === 'decoStop' || s.kind === 'gasSwitch' || s.kind === 'safetyStop';
   const runtimeEnd = s => s.runtimeStart + s.duration;
@@ -443,7 +532,7 @@
     const env = dive.input.environment;
     const byGas = new Map();
     for (const s of dive.segments) {
-      const sac = (s.kind === 'descent' || s.kind === 'bottom') ? settings.bottomSAC : settings.decoSAC;
+      const sac = (s.kind === 'descent' || s.kind === 'bottom' || s.kind === 'travel') ? settings.bottomSAC : settings.decoSAC;
       const k = gasKey(s.gas);
       const cur = byGas.get(k) || { gas: s.gas, litres: 0 };
       cur.litres += consumption(s, sac, env);
@@ -465,11 +554,17 @@
     const missingGases = [...byGas.values()].filter(v => !carried.has(gasKey(v.gas)) && v.litres > 0)
       .map(v => v.gas).sort((a, b) => a.oxygen - b.oxygen);
 
-    let minGas = 2 * settings.stressedSAC * settings.problemSolvingMinutes * ambient(env, dive.input.depth);
-    for (const s of dive.segments) {
-      if (!(s.runtimeStart >= dive.input.bottomTime - 1e-9)) continue;
-      if (!gasEqual(s.gas, dive.input.bottomGas)) break;
-      minGas += consumption(s, 2 * settings.stressedSAC, env);
+    // Rock bottom on the bottom gas: a problem at the end of a level, then the ascent from there.
+    // On a multi-level dive the level needing the most gas counts.
+    let minGas = 0;
+    for (const ascent of dive.levelAscents) {
+      if (!ascent.length) continue;
+      let litres = 2 * settings.stressedSAC * settings.problemSolvingMinutes * ambient(env, ascent[0].startDepth);
+      for (const s of ascent) {
+        if (!gasEqual(s.gas, dive.input.bottomGas)) break;
+        litres += consumption(s, 2 * settings.stressedSAC, env);
+      }
+      minGas = Math.max(minGas, litres);
     }
     const bottomCyl = cylinders.find(c => gasEqual(c.gas, dive.input.bottomGas));
     const consumptionByGas = [...byGas.values()];
@@ -554,7 +649,16 @@
       validGas(i.bottomGas) && Array.isArray(i.decoGases) && i.decoGases.every(validGas) &&
       i.gradientFactors && num(i.gradientFactors.low) && num(i.gradientFactors.high) &&
       i.environment && num(i.environment.surfacePressure) && num(i.environment.metresPerBar) &&
-      (i.safetyStop == null || (num(i.safetyStop.depth) && num(i.safetyStop.minutes)));
+      (i.safetyStop == null || (num(i.safetyStop.depth) && num(i.safetyStop.minutes))) &&
+      (i.levels == null || (Array.isArray(i.levels) && i.levels.every(l => l && num(l.depth) && num(l.minutes))));
+  }
+  // A copy with levels always present (plans saved before multi-level dives have none).
+  function normalizeInput(i) {
+    return Object.assign({}, i, { levels: Array.isArray(i.levels) ? i.levels.map(l => ({ depth: l.depth, minutes: l.minutes })) : [] });
+  }
+  function normalizeLaterDives(list) {
+    return Array.isArray(list) ? list.filter(d => d && num(d.surfaceInterval) && validInput(d.input))
+      .map(d => ({ surfaceInterval: d.surfaceInterval, input: normalizeInput(d.input) })) : [];
   }
   function validCylinder(c) {
     return c && typeof c.id === 'string' && typeof c.name === 'string' && num(c.waterVolume) && num(c.count) &&
@@ -578,7 +682,8 @@
     const plans = o.plans.filter(p => p && typeof p.id === 'string' && typeof p.name === 'string' && validInput(p.input) &&
       Array.isArray(p.cylinders) && p.cylinders.every(validCylinder) && validSettings(p.gasSettings) && !isNaN(Date.parse(p.date)))
       .map(p => ({ id: p.id, name: p.name, date: isoDate(p.date), siteID: typeof p.siteID === 'string' ? p.siteID : undefined,
-        input: p.input, cylinders: p.cylinders, gasSettings: p.gasSettings, notes: typeof p.notes === 'string' ? p.notes : '' }));
+        input: normalizeInput(p.input), cylinders: p.cylinders, gasSettings: p.gasSettings, notes: typeof p.notes === 'string' ? p.notes : '',
+        laterDives: normalizeLaterDives(p.laterDives) }));
     const checklists = o.checklists.filter(c => c && typeof c.id === 'string' && typeof c.title === 'string' && Array.isArray(c.items))
       .map(c => ({ id: c.id, title: c.title, items: c.items.filter(i => i && typeof i.text === 'string')
         .map(i => ({ id: typeof i.id === 'string' ? i.id : i.text, text: i.text, isDone: !!i.isDone })) }));
@@ -601,28 +706,43 @@
   }
   const numberText = x => x === roundAway(x) ? String(Math.trunc(x)) : fmt(x, 1);
   const csvField = s => /[,"\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+  // One row per dive of each saved plan.
   function plansCSV(lib) {
     const rows = [['Date', 'Plan', 'Site', 'Location', 'Max depth (m)', 'Bottom time (min)', 'Bottom gas', 'Deco gases', 'GF',
-      'First stop (m)', 'TTS (min)', 'Runtime (min)', 'CNS %', 'OTU', 'Notes']];
+      'First stop (m)', 'TTS (min)', 'Runtime (min)', 'CNS %', 'OTU', 'Dive', 'Surface interval (min)', 'Levels', 'Notes']];
     const sorted = lib.plans.slice().sort((a, b) => Date.parse(a.date) - Date.parse(b.date));
     for (const p of sorted) {
       const site = lib.sites.find(s => s.id === p.siteID);
-      let r = null;
-      try { r = plan(p.input); } catch (e) { r = null; }
-      rows.push([
-        isoDate(p.date).slice(0, 10), p.name, site ? site.name : '', site ? site.location : '',
-        numberText(p.input.depth), numberText(p.input.bottomTime), gasName(p.input.bottomGas),
-        p.input.decoGases.map(gasName).join(' + '), gfText(p.input.gradientFactors),
-        r && r.firstStopDepth !== null ? numberText(r.firstStopDepth) : '',
-        r ? numberText(Math.ceil(r.timeToSurface)) : '', r ? numberText(Math.ceil(r.totalRuntime)) : '',
-        r ? numberText(roundAway(r.cnsPercent)) : '', r ? numberText(roundAway(r.otu)) : '', p.notes,
-      ]);
+      const later = p.laterDives || [];
+      const results = planDay(p.input, later);
+      [p.input].concat(later.map(d => d.input)).forEach((input, i) => {
+        const r = results[i].plan || null;
+        const levels = input.levels || [];
+        rows.push([
+          isoDate(p.date).slice(0, 10), p.name, site ? site.name : '', site ? site.location : '',
+          numberText(maxDepth(input)), numberText(bottomPhaseMinutes(input)), gasName(input.bottomGas),
+          input.decoGases.map(gasName).join(' + '), gfText(input.gradientFactors),
+          r && r.firstStopDepth !== null ? numberText(r.firstStopDepth) : '',
+          r ? numberText(Math.ceil(r.timeToSurface)) : '', r ? numberText(Math.ceil(r.totalRuntime)) : '',
+          r ? numberText(roundAway(r.cnsPercent)) : '', r ? numberText(roundAway(r.otu)) : '',
+          String(i + 1), i === 0 ? '' : numberText(later[i - 1].surfaceInterval),
+          levels.length ? allLevels(input).map(l => `${numberText(l.depth)} m ${numberText(l.minutes)} min`).join(', ') : '',
+          i === 0 ? p.notes : '',
+        ]);
+      });
     }
     return rows.map(r => r.map(csvField).join(',')).join('\n') + '\n';
   }
 
-  // Plain-text plan for a message or a printed slate.
-  function slate(p, gp, title, site, system = 'metric') {
+  // A surface interval or other span as "45 min", "2 h" or "1 h 30 min".
+  function intervalText(minutes) {
+    const total = roundAway(minutes), h = Math.trunc(total / 60), m = total % 60;
+    if (h === 0) return m + ' min';
+    return m === 0 ? h + ' h' : `${h} h ${m} min`;
+  }
+
+  // Plain-text plan for a message or a printed slate. diveNumber and surfaceInterval describe a repeat dive.
+  function slate(p, gp, title, site, system = 'metric', diveNumber = 1, surfaceInterval = null) {
     const u = units(system);
     const d = m => fmt(u.depth(m), 0) + ' ' + u.depthSymbol;
     const pr = bar => fmt(u.pressure(bar), 0) + ' ' + u.pressureSymbol;
@@ -630,7 +750,8 @@
     const i = p.input;
     const lines = ['DIVEXPLORE · ' + title];
     if (site) lines.push('Site: ' + site.name + (site.location ? ', ' + site.location : ''));
-    lines.push(`${d(i.depth)} · ${Math.trunc(i.bottomTime)} min · ${gfText(i.gradientFactors)}`);
+    if (diveNumber > 1) lines.push('Dive ' + diveNumber + (surfaceInterval !== null ? ` · after ${intervalText(surfaceInterval)} on the surface` : ''));
+    lines.push(allLevels(i).map(l => `${d(l.depth)} · ${Math.trunc(l.minutes)} min`).join(' → ') + ' · ' + gfText(i.gradientFactors));
     lines.push('Gases: ' + [i.bottomGas].concat(i.decoGases).map(gasName).join(', '));
     lines.push('');
     lines.push('DEPTH   STOP   RUN   GAS');
@@ -639,7 +760,7 @@
       lines.push(pad(d(s.startDepth), 8) + pad(String(Math.trunc(Math.ceil(s.duration))), 7) + pad(String(Math.trunc(Math.ceil(runtimeEnd(s)))), 6) + gasName(s.gas));
     }
     lines.push(`Surface at ${Math.trunc(Math.ceil(p.totalRuntime))} min · TTS ${Math.trunc(Math.ceil(p.timeToSurface))} min`);
-    lines.push(`CNS ${fmt(p.cnsPercent, 0)}% · OTU ${fmt(p.otu, 0)}`);
+    lines.push(`CNS ${fmt(p.cnsPercent, 0)}% · OTU ${fmt(p.otu, 0)}` + (p.carryOver ? ` (day ${fmt(p.dayOTU, 0)})` : ''));
     if (gp) {
       lines.push('');
       for (const b of gp.budgets) {
@@ -659,9 +780,9 @@
     physics, RECOMMENDED_MAX_DENSITY, ABSOLUTE_MAX_DENSITY,
     surfaceSaturated, expose, toleratedAmbient, gfText,
     cnsLimitMinutes, exposure,
-    defaultInput, plan, PlanError, noDecompressionLimit, isStop, runtimeEnd, profile,
+    defaultInput, allLevels, maxDepth, bottomPhaseMinutes, plan, planDay, carryOverAfter, PlanError, noDecompressionLimit, isStop, runtimeEnd, profile,
     Reserve, reserveFraction, reserveName, defaultGasSettings, Cylinders, cylinder, uuid, totalWaterVolume, capacity, gasPlan,
-    defaultChecklists, emptyLibrary, parseLibrary, mergeLibrary, libraryJSON, plansCSV, slate, isoDate,
-    validInput, validCylinder, validSettings,
+    defaultChecklists, emptyLibrary, parseLibrary, mergeLibrary, libraryJSON, plansCSV, slate, intervalText, isoDate,
+    validInput, normalizeInput, normalizeLaterDives, validCylinder, validSettings,
   };
 })(typeof window !== 'undefined' ? window : globalThis);
