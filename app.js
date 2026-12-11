@@ -1,3 +1,4 @@
+// Copyright © 2026 Dive_xplore. All rights reserved.
 // Divexplore web app: the screens of the iPhone app (App/DivePlanner) on top of engine.js.
 {
   const K = window.DivePlanKit;
@@ -471,6 +472,7 @@
       <h2>About</h2><div class="card pad">
         <p><b style="color:var(--reserve)">Planning aid only.</b> This app helps trained divers plan. It doesn't replace your training, your tables or your dive computer. Decompression models can't guarantee you won't get decompression sickness. Check every plan against an independent source and dive within your certification.</p>
         <p class="muted" style="margin:0;font-size:14px">Bühlmann ZHL-16C with gradient factors, NOAA CNS limits and OTU. The same engine as the Divexplore iPhone app.</p>
+        <p class="muted" style="margin:10px 0 0;font-size:14px">© 2026 Dive_xplore. All rights reserved.</p>
       </div>`;
   }
   function settingsView() {

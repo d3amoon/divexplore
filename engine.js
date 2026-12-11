@@ -1,3 +1,4 @@
+// Copyright © 2026 Dive_xplore. All rights reserved.
 // Divexplore engine: a line-by-line port of the DivePlanKit Swift package (Sources/DivePlanKit).
 // Keep the two in step: web/test/run.sh checks this file against the Swift engine's output.
 // Data is kept in the same JSON shapes the Swift Codable types use, so backups move between
